@@ -134,14 +134,14 @@ function RequireAuth({ children }) {
 
 const StoreNotificationsContext = createContext(null);
 
-/** Уведомления магазина: одна загрузка на все компоненты (колокольчик и бейдж у «Личный кабинет»). */
+/** Уведомления магазина и поддержки: одна загрузка на кабинет и бейджи. */
 function StoreNotificationsProvider({ children }) {
   const [items, setItems] = useState([]);
   const location = useLocation();
 
   const reload = useCallback(async () => {
     const role = localStorage.getItem("role");
-    if (role !== "store") {
+    if (role !== "store" && role !== "support") {
       setItems([]);
       return;
     }
@@ -159,7 +159,8 @@ function StoreNotificationsProvider({ children }) {
   }, [reload, location.pathname]);
 
   useEffect(() => {
-    if (localStorage.getItem("role") !== "store") return undefined;
+    const role = localStorage.getItem("role");
+    if (role !== "store" && role !== "support") return undefined;
     const t = setInterval(reload, 45000);
     return () => clearInterval(t);
   }, [reload, location.pathname]);
@@ -185,7 +186,7 @@ function useStoreNotifications() {
   return ctx;
 }
 
-/** Кнопка перехода в кабинет с красным бейджем — число непрочитанных ответов поддержки. */
+/** Кнопка в кабинет с бейджем непрочитанных уведомлений (магазин / поддержка). */
 function CabinetLinkWithUnreadBadge({
   variant = "outline",
   size = "lg",
@@ -193,6 +194,30 @@ function CabinetLinkWithUnreadBadge({
 }) {
   const { unreadCount } = useStoreNotifications();
   const role = localStorage.getItem("role") || "store";
+
+  if (role === "support") {
+    const labelSupport =
+      unreadCount > 0
+        ? `Панель поддержки, непросмотренных событий: ${unreadCount}`
+        : "Панель поддержки";
+    return (
+      <span className="relative inline-flex">
+        <Button asChild variant={variant} size={size} className={className}>
+          <Link to="/cabinet" aria-label={labelSupport}>
+            Поддержка
+          </Link>
+        </Button>
+        {unreadCount > 0 ? (
+          <span
+            className="pointer-events-none absolute -right-1 -top-1 flex min-h-[1.25rem] min-w-[1.25rem] items-center justify-center rounded-full border-2 border-black bg-white px-1 tabular-nums text-[10px] font-bold leading-none text-black shadow-sm"
+            aria-hidden
+          >
+            {unreadCount > 99 ? "99+" : unreadCount}
+          </span>
+        ) : null}
+      </span>
+    );
+  }
 
   if (role !== "store") {
     return (
@@ -498,14 +523,17 @@ function NewRequestPage() {
       if (attachments.length > 0) {
         const formData = new FormData();
         attachments.forEach((file) => formData.append("files", file));
-        await axios.post(`${API_URL}/requests/${newId}/attachments`, formData, {
-          headers: { "Content-Type": "multipart/form-data" },
-        });
+        await axios.post(`${API_URL}/requests/${newId}/attachments`, formData);
       }
 
       navigate(`/request-sent/${newId}`, { replace: true });
     } catch (error) {
-      alert("Не удалось создать заявку");
+      const msg =
+        error?.response?.data?.message ||
+        error?.response?.data?.error ||
+        error?.message ||
+        "";
+      alert(msg ? `Не удалось создать заявку: ${msg}` : "Не удалось создать заявку");
       console.error(error);
     } finally {
       setSubmitting(false);
@@ -663,11 +691,14 @@ function CabinetPage() {
   const [filterStore, setFilterStore] = useState("all");
   const [filterPriority, setFilterPriority] = useState("all");
   const [cabinetSection, setCabinetSection] = useState("active");
-  const { items: notificationItems, reload: reloadNotifications } =
-    useStoreNotifications();
+  const {
+    items: notificationItems,
+    unreadCount: cabinetUnreadCount,
+    reload: reloadNotifications,
+  } = useStoreNotifications();
 
-  const unreadReplyRequestIds = useMemo(() => {
-    if (role !== "store") return null;
+  const unreadHighlightRequestIds = useMemo(() => {
+    if (role !== "store" && role !== "support") return null;
     const s = new Set();
     for (const n of notificationItems) {
       if (!n.is_read) s.add(Number(n.request_id));
@@ -716,7 +747,7 @@ function CabinetPage() {
       setSelectedRequest(request);
       setDetailsLoading(true);
       setRequestDetails(null);
-      if (role === "store") {
+      if (role === "store" || role === "support") {
         try {
           await axios.patch(`${API_URL}/notifications/for-request/${request.id}/read`);
         } catch {
@@ -940,8 +971,16 @@ function CabinetPage() {
     <main className="min-h-screen bg-slate-50 p-6">
       <div className="mx-auto max-w-5xl rounded-lg border bg-white p-6 shadow-sm">
         <div className="mb-4 flex items-center justify-between">
-          <h1 className="text-2xl font-semibold">
+          <h1 className="flex flex-wrap items-center gap-2 text-2xl font-semibold">
             {role === "support" ? "Панель поддержки" : "Личный кабинет"}
+            {role === "support" && cabinetUnreadCount > 0 ? (
+              <span
+                className="inline-flex min-h-[1.5rem] min-w-[1.5rem] items-center justify-center rounded-full border border-sky-300 bg-sky-100 px-2 text-xs font-bold tabular-nums text-sky-900"
+                title="Непрочитанные события от магазинов"
+              >
+                {cabinetUnreadCount > 99 ? "99+" : cabinetUnreadCount}
+              </span>
+            ) : null}
           </h1>
           <div className="flex flex-wrap items-center justify-end gap-2">
             {role !== "support" && (
@@ -1104,8 +1143,12 @@ function CabinetPage() {
         ) : (
           <div className="grid gap-2">
             {filteredRequests.map((r) => {
-              const hasUnreadReply =
-                unreadReplyRequestIds?.has(Number(r.id)) ?? false;
+              const hasUnreadHighlight =
+                unreadHighlightRequestIds?.has(Number(r.id)) ?? false;
+              const unreadAria =
+                role === "support"
+                  ? "новая активность магазина"
+                  : "новый ответ поддержки";
               return (
                 <div
                   key={r.id}
@@ -1119,13 +1162,13 @@ function CabinetPage() {
                   }}
                   className={cn(
                     "cursor-pointer rounded-lg border p-3 transition-colors",
-                    hasUnreadReply
+                    hasUnreadHighlight
                       ? "border-sky-200/90 bg-sky-50 hover:bg-sky-100/80"
                       : "border-slate-200 bg-white hover:bg-slate-50"
                   )}
                   aria-label={
-                    hasUnreadReply
-                      ? `${r.title || r.category || "Заявка"}: новый ответ поддержки`
+                    hasUnreadHighlight
+                      ? `${r.title || r.category || "Заявка"}: ${unreadAria}`
                       : undefined
                   }
                   onClick={() => openRequestDialog(r)}

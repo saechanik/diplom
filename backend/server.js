@@ -20,12 +20,23 @@ if (!fs.existsSync(uploadsRoot)) {
   fs.mkdirSync(uploadsRoot, { recursive: true });
 }
 
-/** Если миграцию не гоняли вручную — создаём таблицу уведомлений при старте (иначе бейдж/колокольчик всегда пустые). */
+/** Если миграцию не гоняли вручную — создаём недостающие таблицы при старте. */
 async function ensureStoreNotificationsSchema() {
   try {
     await pool.query(
       `ALTER TABLE stores ADD COLUMN IF NOT EXISTS contact_email VARCHAR(255)`
     );
+    await pool.query(`
+      CREATE TABLE IF NOT EXISTS request_attachments (
+        id SERIAL PRIMARY KEY,
+        request_id INTEGER NOT NULL REFERENCES requests(id) ON DELETE CASCADE,
+        stored_filename VARCHAR(255) NOT NULL,
+        original_filename VARCHAR(255) NOT NULL,
+        mime_type VARCHAR(127),
+        byte_size INTEGER,
+        created_at TIMESTAMPTZ DEFAULT NOW()
+      )
+    `);
     await pool.query(`
       CREATE TABLE IF NOT EXISTS store_notifications (
         id SERIAL PRIMARY KEY,
@@ -41,12 +52,39 @@ async function ensureStoreNotificationsSchema() {
       CREATE INDEX IF NOT EXISTS idx_store_notifications_store_unread
       ON store_notifications(store_id, is_read, id DESC)
     `);
-    console.log("[db] Таблица store_notifications проверена/создана — уведомления магазину будут сохраняться.");
+    await pool.query(`
+      CREATE TABLE IF NOT EXISTS support_notifications (
+        id SERIAL PRIMARY KEY,
+        request_id INTEGER NOT NULL REFERENCES requests(id) ON DELETE CASCADE,
+        title VARCHAR(255) NOT NULL,
+        body TEXT,
+        is_read BOOLEAN DEFAULT FALSE,
+        created_at TIMESTAMPTZ DEFAULT NOW()
+      )
+    `);
+    await pool.query(`
+      CREATE INDEX IF NOT EXISTS idx_support_notifications_unread
+      ON support_notifications(is_read, id DESC)
+    `);
+    console.log(
+      "[db] Схема: вложения, уведомления магазина и поддержки проверены/созданы."
+    );
   } catch (e) {
     console.error(
-      "[db] Не удалось создать схему уведомлений (store_notifications):",
+      "[db] Не удалось применить схему таблиц уведомлений/вложений:",
       e.message
     );
+  }
+}
+
+async function insertSupportNotification(requestId, title, body) {
+  try {
+    await pool.query(
+      `INSERT INTO support_notifications (request_id, title, body) VALUES ($1, $2, $3)`,
+      [requestId, title, String(body || "").slice(0, 2000)]
+    );
+  } catch (e) {
+    console.error("[support_notifications]", e.message);
   }
 }
 
@@ -229,8 +267,19 @@ app.get("/requests", requireAuth, async (req, res) => {
          RETURNING id, store_id, title, category, priority, status, created_at`,
         [requestStoreId, title, description, category, priority || "medium"]
       );
-  
-      res.status(201).json(result.rows[0]);
+
+      const created = result.rows[0];
+      if (req.user.role === "store") {
+        const threadTitle =
+          String(title || "").replace(/\r?\n/g, " ").trim() || "Обращение";
+        await insertSupportNotification(
+          created.id,
+          `Новая заявка «${threadTitle}»`,
+          String(description || "").slice(0, 500)
+        );
+      }
+
+      res.status(201).json(created);
     } catch (error) {
       res.status(500).json({ message: error.message });
     }
@@ -454,6 +503,28 @@ app.post("/requests/:id/comments", requireAuth, async (req, res) => {
           e.message
         );
       }
+    } else {
+      try {
+        const meta = await pool.query(
+          `SELECT r.title FROM requests r WHERE r.id = $1`,
+          [requestId]
+        );
+        const row = meta.rows[0];
+        if (row) {
+          const threadTitle =
+            String(row.title || "").replace(/\r?\n/g, " ").trim() || "Обращение";
+          await insertSupportNotification(
+            requestId,
+            `Сообщение магазина по «${threadTitle}»`,
+            text.trim().slice(0, 2000)
+          );
+        }
+      } catch (e) {
+        console.error(
+          "[support_notifications] Комментарий сохранён, уведомление не создано:",
+          e.message
+        );
+      }
     }
 
     return res.status(201).json(result.rows[0]);
@@ -516,6 +587,14 @@ app.patch("/requests/:id/feedback", requireAuth, async (req, res) => {
       [requestId, "store", feedbackText]
     );
 
+    const threadTitle =
+      String(requestRow.title || "").replace(/\r?\n/g, " ").trim() || "Обращение";
+    await insertSupportNotification(
+      requestId,
+      `Оценка магазина по «${threadTitle}»`,
+      feedbackText
+    );
+
     return res.json(updateResult.rows[0]);
   } catch (error) {
     return res.status(500).json({ message: error.message });
@@ -567,6 +646,14 @@ app.patch("/requests/:id/close", requireAuth, async (req, res) => {
       [requestId, "store", "Магазин подтвердил выполнение работ и закрыл заявку."]
     );
 
+    const threadTitle =
+      String(requestRow.title || "").replace(/\r?\n/g, " ").trim() || "Обращение";
+    await insertSupportNotification(
+      requestId,
+      `Магазин закрыл заявку «${threadTitle}»`,
+      "Магазин подтвердил выполнение работ и закрыл заявку."
+    );
+
     return res.json(updateResult.rows[0]);
   } catch (error) {
     return res.status(500).json({ message: error.message });
@@ -610,6 +697,20 @@ app.post(
         inserted.push(ins.rows[0]);
       }
       await pool.query("UPDATE requests SET updated_at = NOW() WHERE id = $1", [requestId]);
+
+      if (req.user.role !== "support") {
+        const tr = await pool.query("SELECT title FROM requests WHERE id = $1", [requestId]);
+        const trow = tr.rows[0];
+        const threadTitle =
+          String(trow?.title || "").replace(/\r?\n/g, " ").trim() || "Обращение";
+        const names = files.map((f) => f.originalname).filter(Boolean).join(", ");
+        await insertSupportNotification(
+          requestId,
+          `Новые вложения к «${threadTitle}»`,
+          names || `${files.length} файл(ов)`
+        );
+      }
+
       return res.status(201).json({ attachments: inserted });
     } catch (error) {
       return res.status(500).json({ message: error.message });
@@ -655,6 +756,16 @@ app.get("/requests/:rid/attachments/:aid", async (req, res) => {
 
 app.get("/notifications", requireAuth, async (req, res) => {
   try {
+    if (req.user.role === "support") {
+      const result = await pool.query(
+        `SELECT n.id, n.request_id, n.title, n.body, n.is_read, n.created_at, r.title AS request_title
+         FROM support_notifications n
+         JOIN requests r ON r.id = n.request_id
+         ORDER BY n.id DESC
+         LIMIT 100`
+      );
+      return res.json(result.rows);
+    }
     if (req.user.role !== "store") {
       return res.json([]);
     }
@@ -675,6 +786,12 @@ app.get("/notifications", requireAuth, async (req, res) => {
 
 app.patch("/notifications/read-all", requireAuth, async (req, res) => {
   try {
+    if (req.user.role === "support") {
+      await pool.query(
+        "UPDATE support_notifications SET is_read = TRUE WHERE is_read = FALSE"
+      );
+      return res.json({ ok: true });
+    }
     if (req.user.role !== "store") {
       return res.status(403).json({ message: "Forbidden" });
     }
@@ -690,10 +807,17 @@ app.patch("/notifications/read-all", requireAuth, async (req, res) => {
 
 app.patch("/notifications/for-request/:requestId/read", requireAuth, async (req, res) => {
   try {
+    const requestId = Number(req.params.requestId);
+    if (req.user.role === "support") {
+      await pool.query(
+        "UPDATE support_notifications SET is_read = TRUE WHERE request_id = $1 AND is_read = FALSE",
+        [requestId]
+      );
+      return res.json({ ok: true });
+    }
     if (req.user.role !== "store") {
       return res.status(403).json({ message: "Forbidden" });
     }
-    const requestId = Number(req.params.requestId);
     await pool.query(
       "UPDATE store_notifications SET is_read = TRUE WHERE store_id = $1 AND request_id = $2",
       [req.user.storeId, requestId]
@@ -706,10 +830,20 @@ app.patch("/notifications/for-request/:requestId/read", requireAuth, async (req,
 
 app.patch("/notifications/:nid/read", requireAuth, async (req, res) => {
   try {
+    const nid = Number(req.params.nid);
+    if (req.user.role === "support") {
+      const upd = await pool.query(
+        "UPDATE support_notifications SET is_read = TRUE WHERE id = $1 RETURNING id",
+        [nid]
+      );
+      if (upd.rows.length === 0) {
+        return res.status(404).json({ message: "Not found" });
+      }
+      return res.json({ ok: true });
+    }
     if (req.user.role !== "store") {
       return res.status(403).json({ message: "Forbidden" });
     }
-    const nid = Number(req.params.nid);
     const upd = await pool.query(
       "UPDATE store_notifications SET is_read = TRUE WHERE id = $1 AND store_id = $2 RETURNING id",
       [nid, req.user.storeId]
